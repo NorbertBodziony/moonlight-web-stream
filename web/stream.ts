@@ -17,7 +17,36 @@ import { requestKeyboardLock } from "./iframe.js";
 
 let I = getTranslations(getCurrentLanguage())
 
+type OpenBotViewerState = "connecting" | "connected" | "error"
+
+async function reportOpenBotState(state: OpenBotViewerState, transport?: "p2p" | "relay", message?: string) {
+    const match = /^\/v1\/remote-screen\/sessions\/([A-Za-z0-9-]+)\/moonlight(?:\/|$)/.exec(location.pathname)
+    const sessionId = match?.[1]
+    if (!sessionId) {
+        return
+    }
+    const payload = {
+        source: "openbot-moonlight",
+        type: "viewer-state",
+        sessionId,
+        state,
+        ...(transport ? { transport } : {}),
+        ...(message ? { message } : {})
+    }
+    window.parent.postMessage(payload, "*")
+    try {
+        await fetch(`/v1/remote-screen/sessions/${sessionId}/viewer-state`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+        })
+    } catch {
+        // The parent still receives the state when the audit endpoint is unavailable.
+    }
+}
+
 async function startApp() {
+    void reportOpenBotState("connecting")
     const api = await getApi()
 
     const bootstrapRole = await apiGetRole(api, { id: null })
@@ -102,6 +131,9 @@ class ViewerApp implements Component {
         this.api = api
 
         const settings = getLocalStreamSettings(bootstrapRole.default_settings)
+        settings.dataTransport = "webrtc"
+        settings.playAudioLocal = false
+        settings.enterFullscreenOnStreamStart = false
         Object.assign(this.inputConfig, {
             mouseMode: settings.mouseMode,
             mouseScrollMode: settings.mouseScrollMode,
@@ -175,8 +207,6 @@ class ViewerApp implements Component {
     private addListeners(element: GlobalEventHandlers) {
         element.addEventListener("keydown", this.onKeyDown.bind(this), { passive: false })
         element.addEventListener("keyup", this.onKeyUp.bind(this), { passive: false })
-        element.addEventListener("paste", this.onPaste.bind(this))
-
         element.addEventListener("mousedown", this.onMouseButtonDown.bind(this), { passive: false })
         element.addEventListener("mouseup", this.onMouseButtonUp.bind(this), { passive: false })
         element.addEventListener("mousemove", this.onMouseMove.bind(this), { passive: false })
@@ -196,19 +226,6 @@ class ViewerApp implements Component {
 
         // Add app info listener
         this.stream.addInfoListener(this.onInfo.bind(this))
-
-        // Create connection info modal
-        const connectionInfo = new ConnectionInfoModal()
-        const connectionInfoListener = connectionInfo.onInfo.bind(connectionInfo)
-        this.stream.addInfoListener(connectionInfoListener)
-        void showModal(connectionInfo).then(async () => {
-            this.stream.removeInfoListener(connectionInfoListener)
-            if (this.autoEnterFullscreenOnStart && this.pendingAutoFullscreenPrompt && !this.fullscreenPromptShown && !this.isFullscreen()) {
-                this.fullscreenPromptShown = true
-                this.pendingAutoFullscreenPrompt = false
-                this.armFullscreenOnNextInteraction()
-            }
-        })
 
         // Start animation frame loop
         this.onTouchUpdate()
@@ -232,6 +249,11 @@ class ViewerApp implements Component {
             document.title = `Stream: ${app.title}`
         } else if (data.type == "connectionComplete") {
             this.sidebar.onCapabilitiesChange(data.capabilities)
+        } else if (data.type == "videoReady") {
+            const transport = await this.stream.getConnectionRoute()
+            void reportOpenBotState("connected", transport)
+        } else if (data.type == "addDebugLine" && (data.additional?.type == "fatal" || data.additional?.type == "fatalDescription")) {
+            void reportOpenBotState("error", undefined, data.line)
         }
     }
 
@@ -246,7 +268,6 @@ class ViewerApp implements Component {
         this.focusInput()
 
         this.stream.getVideoRenderer()?.onUserInteraction()
-        this.stream.getAudioPlayer()?.onUserInteraction()
     }
     private armFullscreenOnNextInteraction() {
         if (this.autoEnterFullscreenOnStart) {

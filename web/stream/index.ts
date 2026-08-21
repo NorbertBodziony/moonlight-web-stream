@@ -1,17 +1,12 @@
 import { Api } from "../api.js"
 import { App, ConnectionStatus, GeneralClientMessage, GeneralServerMessage, StreamCapabilities, StreamClientMessage, StreamPermissions, StreamServerMessage, StreamSettings, TransportChannelId } from "../api_bindings.js"
-import { showNotification } from "../component/notification.js"
 import { Component } from "../component/index.js"
-import { Settings, TransportType } from "../component/settings_menu.js"
-import { AudioPlayer } from "./audio/index.js"
-import { buildAudioPipeline } from "./audio/pipeline.js"
+import { Settings } from "../component/settings_menu.js"
 import { BIG_BUFFER, ByteBuffer } from "./buffer.js"
 import { defaultStreamInputConfig, StreamInput } from "./input.js"
 import { Logger, LogMessageInfo } from "./log.js"
-import { gatherPipeInfo } from "./pipeline/index.js"
 import { StreamStats } from "./stats.js"
 import { Transport, TransportShutdown } from "./transport/index.js"
-import { WebSocketTransport } from "./transport/web_socket.js"
 import { WebRTCTransport } from "./transport/webrtc.js"
 import { allVideoCodecs, andVideoCodecs, createSupportedVideoFormatsBits, emptyVideoCodecs, getSelectedVideoCodec, hasAnyCodec, VideoCodecSupport } from "./video.js"
 import { VideoRenderer } from "./video/index.js"
@@ -88,7 +83,6 @@ function isFirefox(): boolean {
 }
 
 const WEBRTC_CONNECT_TIMEOUT_MS = 15000
-const FALLBACK_RECONNECT_DELAY_MS = 500
 
 export class Stream implements Component {
     private logger: Logger = new Logger()
@@ -106,10 +100,8 @@ export class Stream implements Component {
 
     private ws: WebSocket
     private iceServers: Array<RTCIceServer> | null = null
-    private transportOverride: TransportType | null = null
 
     private videoRenderer: VideoRenderer | null = null
-    private audioPlayer: AudioPlayer | null = null
 
     private input: StreamInput
     private stats: StreamStats
@@ -206,13 +198,6 @@ export class Stream implements Component {
             const height = message.ConnectionComplete.height
             const fps = message.ConnectionComplete.fps
 
-            const audioSampleRate = message.ConnectionComplete.audio_sample_rate
-            const audioChannelCount = message.ConnectionComplete.audio_channel_count
-            const audioStreams = message.ConnectionComplete.audio_streams
-            const audioCoupledStreams = message.ConnectionComplete.audio_coupled_streams
-            const audioSamplesPerFrame = message.ConnectionComplete.audio_samples_per_frame
-            const audioMapping = message.ConnectionComplete.audio_mapping
-
             const format = getSelectedVideoCodec(formatRaw)
             if (format == null) {
                 this.debugLog(`Video Format ${formatRaw} was not found! Couldn't start stream!`, { type: "fatal" })
@@ -235,31 +220,16 @@ export class Stream implements Component {
                 this.debugLog("HDR requested by user, waiting for host confirmation...")
             }
 
-            // we should allow streaming without audio
-            if (!this.audioPlayer) {
-                showNotification("Failed to find supported audio player -> audio is missing.")
+            if (!this.videoRenderer) {
+                throw "Video renderer not initialized!"
             }
 
-            if (!this.videoRenderer || !this.audioPlayer) {
-                throw "Video renderer or audio player not initialized!"
-            }
-
-            await Promise.all([
-                this.videoRenderer.setup({
-                    codec: format,
-                    fps,
-                    width,
-                    height,
-                }),
-                this.audioPlayer.setup({
-                    sampleRate: audioSampleRate,
-                    channels: audioChannelCount,
-                    streams: audioStreams,
-                    coupledStreams: audioCoupledStreams,
-                    samplesPerFrame: audioSamplesPerFrame,
-                    mapping: audioMapping,
-                })
-            ])
+            await this.videoRenderer.setup({
+                codec: format,
+                fps,
+                width,
+                height,
+            })
 
             this.markConnectionComplete()
         } else if ("ConnectionTerminated" in message) {
@@ -294,31 +264,19 @@ export class Stream implements Component {
     async startConnection() {
         this.debugLog(`Permissions: ${JSON.stringify(this.permissions)}`)
 
-        const desiredTransport = this.transportOverride ?? this.settings.dataTransport
-        this.debugLog(`Using transport: ${desiredTransport}`)
-
-        if (desiredTransport == "auto") {
-            let shutdownReason = await this.tryWebRTCTransport()
-
-            if (shutdownReason == "failednoconnect") {
-                this.debugLog("Failed to establish WebRTC connection. Falling back to Web Socket transport.", { type: "ifErrorDescription" })
-                await this.restartWithFreshTransportFallback("websocket")
-                return
-            }
-        } else if (desiredTransport == "webrtc") {
-            await this.tryWebRTCTransport()
-        } else if (desiredTransport == "websocket") {
-            await this.tryWebSocketTransport()
+        this.debugLog("Using transport: webrtc")
+        const shutdownReason = await this.tryWebRTCTransport()
+        if (shutdownReason == "failednoconnect") {
+            this.debugLog("Failed to establish the required WebRTC connection.", { type: "fatalDescription" })
         }
-
-        this.debugLog("Tried all configured transport options but no connection was possible", { type: "fatal" })
     }
 
     private transport: Transport | null = null
 
     private createControlWebSocket(): WebSocket {
-        const wsApiHost = this.api.host_url.replace(/^http(s)?:/, "ws$1:")
-        const ws = new WebSocket(`${wsApiHost}/host/stream`)
+        const streamPath = location.pathname.replace(/\/moonlight(?:\/.*)?$/, "/stream")
+        const wsOrigin = location.origin.replace(/^http(s)?:/, "ws$1:")
+        const ws = new WebSocket(`${wsOrigin}${streamPath}`)
 
         ws.addEventListener("error", (event) => {
             if (this.ws !== ws) {
@@ -332,11 +290,11 @@ export class Stream implements Component {
             }
             this.onWsOpen()
         })
-        ws.addEventListener("close", () => {
+        ws.addEventListener("close", (event) => {
             if (this.ws !== ws) {
                 return
             }
-            this.onWsClose()
+            this.onWsClose(event)
         })
         ws.addEventListener("message", (event) => {
             if (this.ws !== ws) {
@@ -357,35 +315,6 @@ export class Stream implements Component {
             }
         })
     }
-    private async restartWithFreshTransportFallback(transport: TransportType): Promise<void> {
-        this.transportOverride = transport
-        this.resetVideoReadyState()
-
-        if (this.transport) {
-            await this.transport.close()
-            this.transport = null
-        }
-
-        this.wsSendBuffer.length = 0
-        const oldWs = this.ws
-
-        if (oldWs.readyState == WebSocket.OPEN || oldWs.readyState == WebSocket.CONNECTING) {
-            oldWs.close()
-            await new Promise<void>((resolve) => {
-                const timeout = window.setTimeout(() => resolve(), 1000)
-                oldWs.addEventListener("close", () => {
-                    window.clearTimeout(timeout)
-                    resolve()
-                }, { once: true })
-            })
-        }
-
-        await new Promise((resolve) => window.setTimeout(resolve, FALLBACK_RECONNECT_DELAY_MS))
-
-        this.ws = this.createControlWebSocket()
-        this.sendInitMessage()
-    }
-
     private setTransport(transport: Transport) {
         if (this.transport) {
             this.transport.close()
@@ -518,8 +447,10 @@ export class Stream implements Component {
         const transport = new WebRTCTransport(this.logger)
         transport.onsendmessage = (message) => this.sendWsMessage({ WebRtc: message })
 
+        const iceTransportPolicy = new URLSearchParams(location.search).get("icePolicy") == "relay" ? "relay" : "all"
         transport.initPeer({
-            iceServers: this.iceServers
+            iceServers: this.iceServers,
+            iceTransportPolicy
         })
         this.setTransport(transport)
 
@@ -565,60 +496,13 @@ export class Stream implements Component {
             }
         })
     }
-    private async tryWebSocketTransport() {
-        if (!this.permissions.allow_transport_websockets) {
-            this.debugLog("Not trying WebSocket transport becaues permissions disallow it")
-            return
-        }
-
-        this.debugLog("Trying Web Socket transport")
-
-        this.sendWsMessage({
-            SetTransport: "WebSocket"
-        })
-
-        const transport = new WebSocketTransport(this.ws, BIG_BUFFER, this.logger)
-
-        this.setTransport(transport)
-
-        const videoCodecSupport = await this.createPipelines()
-        if (!videoCodecSupport) {
-            this.debugLog("Failed to start stream because no video pipeline with support for the specified codec was found!", { type: "fatalDescription" })
-            return
-        }
-
-        await this.startStream(videoCodecSupport)
-
-        return new Promise((resolve) => {
-            transport.onclose = (shutdown) => {
-                resolve(shutdown)
-            }
-        })
-    }
-
     private async createPipelines(): Promise<VideoCodecSupport | null> {
-        // Print supported pipes
-        const pipesInfo = await gatherPipeInfo()
-
-        this.logger.debug(`Supported Pipes: {`)
-        let isFirst = true
-        for (const [pipe, info] of pipesInfo) {
-            this.logger.debug(`${isFirst ? "" : ","}"${pipe.name}": ${JSON.stringify(info)}`)
-            isFirst = false
-        }
-        this.logger.debug(`}`)
-
-        // Create pipelines
-        const [supportedVideoCodecs] = await Promise.all([this.createVideoRenderer(), this.createAudioPlayer()])
+        const supportedVideoCodecs = await this.createVideoRenderer()
 
         const videoPipelineName = `${this.transport?.getChannel(TransportChannelId.HOST_VIDEO).type} (transport) -> ${this.videoRenderer?.implementationName} (renderer)`
         this.debugLog(`Using video pipeline: ${videoPipelineName}`)
 
-        const audioPipelineName = `${this.transport?.getChannel(TransportChannelId.HOST_AUDIO).type} (transport) -> ${this.audioPlayer?.implementationName} (player)`
-        this.debugLog(`Using audio pipeline: ${audioPipelineName}`)
-
         this.stats.setVideoPipeline(videoPipelineName, this.videoRenderer)
-        this.stats.setAudioPipeline(audioPipelineName, this.audioPlayer)
 
         return supportedVideoCodecs
     }
@@ -707,64 +591,13 @@ export class Stream implements Component {
 
         return pipelineCodecSupport
     }
-    private async createAudioPlayer(): Promise<boolean> {
-        if (this.audioPlayer) {
-            this.debugLog("Found an old audio player -> cleaning it up")
-
-            this.audioPlayer.unmount(this.divElement)
-            this.audioPlayer.cleanup()
-            this.audioPlayer = null
-        }
-        if (!this.transport) {
-            this.debugLog("Failed to setup audio without transport")
-            return false
-        }
-
-        this.transport.setupHostAudio({
-            type: ["audiotrack", "data"]
-        })
-
-        const audio = this.transport?.getChannel(TransportChannelId.HOST_AUDIO)
-        if (audio.type == "audiotrack") {
-            const { audioPlayer, error } = await buildAudioPipeline("audiotrack", this.settings, this.logger)
-
-            if (error) {
-                return false
-            }
-
-            audioPlayer.mount(this.divElement)
-
-            audio.addTrackListener((track) => audioPlayer.setTrack(track))
-
-            this.audioPlayer = audioPlayer
-        } else if (audio.type == "data") {
-            const { audioPlayer, error } = await buildAudioPipeline("data", this.settings, this.logger)
-
-            if (error) {
-                return false
-            }
-
-            audioPlayer.mount(this.divElement)
-
-            audio.addReceiveListener((data) => {
-                audioPlayer.submitPacket(data)
-            })
-
-            this.audioPlayer = audioPlayer
-        } else {
-            this.debugLog(`Cannot find audio pipeline for transport type "${audio.type}"`)
-            return false
-        }
-
-        return true
-    }
     private async startStream(videoCodecSupport: VideoCodecSupport): Promise<void> {
         const settings: StreamSettings = {
             bitrate_kbps: this.settings.bitrate,
             fps: this.settings.fps,
             width: this.streamerSize[0],
             height: this.streamerSize[1],
-            play_audio_local: this.settings.playAudioLocal,
+            play_audio_local: false,
             supported_codecs: createSupportedVideoFormatsBits(videoCodecSupport),
             hdr: this.settings.hdr ?? false,
         }
@@ -800,10 +633,6 @@ export class Stream implements Component {
     getVideoRenderer(): VideoRenderer | null {
         return this.videoRenderer
     }
-    getAudioPlayer(): AudioPlayer | null {
-        return this.audioPlayer
-    }
-
     // -- Raw Web Socket stuff
     private wsSendBuffer: Array<string> = []
 
@@ -814,8 +643,11 @@ export class Stream implements Component {
             this.ws.send(raw)
         }
     }
-    private onWsClose() {
+    private onWsClose(event: CloseEvent) {
         this.debugLog(`Web Socket Closed`)
+        if (event.code == 4410) {
+            location.reload()
+        }
     }
     private onError(event: Event) {
         this.debugLog(`Web Socket or WebRtcPeer Error`)
@@ -864,6 +696,13 @@ export class Stream implements Component {
     }
     getStats(): StreamStats {
         return this.stats
+    }
+
+    async getConnectionRoute(): Promise<"p2p" | "relay"> {
+        if (!(this.transport instanceof WebRTCTransport)) {
+            throw new Error("OpenBot requires WebRTC transport")
+        }
+        return this.transport.getConnectionRoute()
     }
 
     getStreamerSize(): [number, number] {

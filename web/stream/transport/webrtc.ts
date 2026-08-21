@@ -15,6 +15,37 @@ export class WebRTCTransport implements Transport {
         this.logger = logger ?? null
     }
 
+    async getConnectionRoute(): Promise<"p2p" | "relay"> {
+        if (!this.peer) {
+            throw new Error("WebRTC peer is not ready")
+        }
+
+        const stats = await this.peer.getStats()
+        type OpenBotRtcStats = RTCStats & {
+            selectedCandidatePairId?: string
+            nominated?: boolean
+            state?: string
+            localCandidateId?: string
+            remoteCandidateId?: string
+            candidateType?: string
+        }
+        const reports: OpenBotRtcStats[] = []
+        stats.forEach((report) => reports.push(report as OpenBotRtcStats))
+        const transport = reports.find((report) => report.type == "transport" && report.selectedCandidatePairId)
+        let selectedPair: OpenBotRtcStats | undefined
+        const selectedPairId = transport?.selectedCandidatePairId
+        if (selectedPairId) {
+            selectedPair = stats.get(selectedPairId) as OpenBotRtcStats | undefined
+        }
+        selectedPair ??= reports.find((report) => report.type == "candidate-pair" && report.nominated && report.state == "succeeded")
+        if (!selectedPair) {
+            return "p2p"
+        }
+        const localCandidate = selectedPair.localCandidateId ? stats.get(selectedPair.localCandidateId) as OpenBotRtcStats : null
+        const remoteCandidate = selectedPair.remoteCandidateId ? stats.get(selectedPair.remoteCandidateId) as OpenBotRtcStats : null
+        return localCandidate?.candidateType == "relay" || remoteCandidate?.candidateType == "relay" ? "relay" : "p2p"
+    }
+
     async initPeer(configuration?: RTCConfiguration) {
         this.logger?.debug(`Creating Client Peer`)
 
