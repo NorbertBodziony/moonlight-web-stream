@@ -254,7 +254,7 @@ impl Default for V3RolePermissions {
             allow_codec_av1: true,
             allow_hdr: true,
             allow_transport_webrtc: true,
-            allow_transport_websockets: true,
+            allow_transport_websockets: false,
         }
     }
 }

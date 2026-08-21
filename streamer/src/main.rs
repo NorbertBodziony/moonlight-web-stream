@@ -62,7 +62,7 @@ use crate::{
     dynamic_ice_servers::load_dynamic_ice_servers,
     transport::{
         InboundPacket, OutboundPacket, TransportError, TransportEvent, TransportEvents,
-        TransportSender, web_socket,
+        TransportSender,
         webrtc::{self},
     },
     video::StreamVideoDecoder,
@@ -655,17 +655,9 @@ impl StreamConnection {
                         };
                         self.set_transport(Box::new(sender), Box::new(events)).await;
                     }
-                    TransportType::WebSocket if self.permissions.allow_transport_websockets => {
-                        info!("Trying Web Socket transport");
-
-                        let (sender, events) = match web_socket::new().await {
-                            Ok(value) => value,
-                            Err(err) => {
-                                error!("Failed to start web socket transport: {err}");
-                                return;
-                            }
-                        };
-                        self.set_transport(Box::new(sender), Box::new(events)).await;
+                    TransportType::WebSocket => {
+                        warn!("OpenBot embedded mode rejects WebSocket media transport");
+                        return;
                     }
                     transport => {
                         warn!(

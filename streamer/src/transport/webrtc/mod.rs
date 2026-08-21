@@ -61,14 +61,12 @@ use crate::{
         InboundPacket, OutboundPacket, TransportChannel, TransportError, TransportEvent,
         TransportEvents, TransportSender,
         webrtc::{
-            audio::{WebRtcAudio, register_audio_codecs},
             sender::register_header_extensions,
             video::{WebRtcVideo, register_video_codecs},
         },
     },
 };
 
-mod audio;
 mod sender;
 mod video;
 
@@ -79,7 +77,6 @@ struct WebRtcInner {
     stats_channel: Arc<RTCDataChannel>,
     input_channels: Mutex<Vec<Arc<RTCDataChannel>>>,
     video: Mutex<WebRtcVideo>,
-    audio: Mutex<WebRtcAudio>,
     // Timeout / Terminate
     pub timeout_terminate_request: Mutex<Option<Instant>>,
 }
@@ -87,7 +84,7 @@ struct WebRtcInner {
 pub async fn new(
     config: &WebRtcConfig,
     video_frame_queue_size: usize,
-    audio_sample_queue_size: usize,
+    _audio_sample_queue_size: usize,
 ) -> Result<(WebRTCTransportSender, WebRTCTransportEvents), anyhow::Error> {
     // -- Configure WebRTC
     let rtc_config = RTCConfiguration {
@@ -131,7 +128,6 @@ pub async fn new(
     // -- Register media codecs
     // TODO: register them based on the sdp
     let mut api_media = MediaEngine::default();
-    register_audio_codecs(&mut api_media).expect("failed to register audio codecs");
     register_video_codecs(&mut api_media).expect("failed to register video codecs");
     register_header_extensions(&mut api_media).expect("failed to register header extensions");
 
@@ -163,14 +159,9 @@ pub async fn new(
         stats_channel,
         input_channels: Default::default(),
         video: Mutex::new(WebRtcVideo::new(
-            runtime.clone(),
-            Arc::downgrade(&peer),
-            video_frame_queue_size,
-        )),
-        audio: Mutex::new(WebRtcAudio::new(
             runtime,
             Arc::downgrade(&peer),
-            audio_sample_queue_size,
+            video_frame_queue_size,
         )),
         timeout_terminate_request: Mutex::new(None),
     });
@@ -619,15 +610,11 @@ impl TransportSender for WebRTCTransportSender {
         audio_config: AudioConfig,
         stream_config: OpusMultistreamConfig,
     ) -> i32 {
-        let mut audio = self.inner.audio.lock().await;
-
-        audio.setup(&self.inner, audio_config, stream_config).await
+        let _ = (audio_config, stream_config);
+        0
     }
     async fn send_audio_sample(&self, data: &[u8]) -> Result<(), TransportError> {
-        let mut audio = self.inner.audio.lock().await;
-
-        audio.send_audio_sample(data).await;
-
+        let _ = data;
         Ok(())
     }
 

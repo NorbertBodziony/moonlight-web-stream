@@ -1,9 +1,3 @@
-import { AudioBufferPipe } from "../audio/audio_buffer_pipe.js";
-import { AudioContextTrackPipe } from "../audio/audio_context_track_pipe.js";
-import { OpusAudioDecoderPipe } from "../audio/opus_decoder_pipe.js";
-import { AudioDecoderPipe } from "../audio/audio_decoder_pipe.js";
-import { DepacketizeAudioPipe } from "../audio/depacketize_pipe.js";
-import { AudioMediaStreamTrackGeneratorPipe } from "../audio/media_stream_track_generator_pipe.js";
 import { Logger } from "../log.js";
 import { VideoCodecSupport } from "../video.js";
 import { OpenH264DecoderPipe } from "../video/openh264_decoder_pipe.js";
@@ -156,12 +150,5 @@ export function pipes(): Array<PipeStatic> {
         WorkerVideoMediaStreamProcessorCanvasPipe,
         WorkerDataToVideoTrackPipe,
         WorkerDataToCanvasGlRenderOpenH264Pipe,
-        // Audio
-        DepacketizeAudioPipe,
-        AudioMediaStreamTrackGeneratorPipe,
-        AudioDecoderPipe,
-        OpusAudioDecoderPipe,
-        AudioBufferPipe,
-        AudioContextTrackPipe,
     ]
 }
